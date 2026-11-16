@@ -422,7 +422,7 @@ function readNewCards() {
 					customRatingDiv.appendChild(avgRatingDiv);
 					modifiedRatingDiv.appendChild(customRatingDiv);
 
-                    var internalApiDomain = window.location.href.split('/catalog')[0];
+					var internalApiDomain = window.location.href.split('/catalog')[0];
 					fetch(`${internalApiDomain}/internal/v1/get-rating/${resultId}`)
 						.then(r => {
 							if (r.ok) {
@@ -759,43 +759,73 @@ function acornize() {
 }
 
 function displayRatingsOnAssetPage() {
-    var urlSplit = window.location.href.split("/asset/")
-	var assetId = urlSplit[1].split("/")[0];
-	var ratingDiv = document.getElementsByClassName("Rating")[0];
-	var customRatingDiv = document.createElement("div");
-	customRatingDiv.appendChild(createAcornizerIconElement(20));
-	customRatingDiv.style = "display: flex; justify-content: space-between; margin-right: 4rem;";
-	var avgRatingDiv = document.createElement("div");
-	avgRatingDiv.id = "avgRating";
-	avgRatingDiv.innerHTML = 'Avg: (loading...)';
-	customRatingDiv.appendChild(avgRatingDiv);
-	ratingDiv.insertBefore(customRatingDiv, ratingDiv.firstChild);
+	const match = window.location.pathname.match(/\/asset\/(\d+)/);
+	if (!match) return;
+	const assetId = match[1];
+	const apiOrigin = window.location.origin;
 
-	fetch(`${urlSplit[0]}/internal/v1/get-rating/${assetId}`)
-		.then(r => {
-			if (r.ok) {
-				return r.json();
-			}
-			throw new Error('rating query failed');
-		})
-		.then(data => {
-			var ratingDivToUpdate = document.getElementById("avgRating");
-			var resultRatings = data[assetId];
-			var avgText = 'None';
-			if (resultRatings.ratingAverage > 0) {
-				avgText = parseFloat(resultRatings.ratingAverage.toFixed(3)).toString();
-			}
-			ratingDivToUpdate.innerHTML = 'Avg: ' + avgText;
-		})
-		.catch(err => {
-			console.error('rating query failed');
-		});
+	const injectRating = (ratingDiv) => {
+		if (document.getElementById("avgRating")) return;
+
+		var customRatingDiv = document.createElement("div");
+		customRatingDiv.appendChild(createAcornizerIconElement(20));
+		customRatingDiv.style = "display: flex; justify-content: space-between; margin-right: 4rem;";
+
+		var avgRatingDiv = document.createElement("div");
+		avgRatingDiv.id = "avgRating";
+		avgRatingDiv.innerHTML = 'Avg: (loading...)';
+		customRatingDiv.appendChild(avgRatingDiv);
+
+		ratingDiv.insertBefore(customRatingDiv, ratingDiv.firstChild);
+
+		fetch(`${apiOrigin}/internal/v1/get-rating/${assetId}`)
+			.then(r => {
+				if (r.ok) {
+					return r.json();
+				}
+				throw new Error('rating query failed');
+			})
+			.then(data => {
+				var ratingDivToUpdate = document.getElementById("avgRating");
+				if (!ratingDivToUpdate) return;
+				var resultRatings = data[assetId];
+				var avgText = 'None';
+				if (resultRatings && resultRatings.ratingAverage > 0) {
+					avgText = parseFloat(resultRatings.ratingAverage.toFixed(3)).toString();
+				}
+				ratingDivToUpdate.innerHTML = 'Avg: ' + avgText;
+			})
+			.catch(err => {
+				console.error('rating query failed', err);
+			});
+	};
+
+	const existingRatingDiv = document.getElementsByClassName("Rating")[0];
+	if (existingRatingDiv) {
+		injectRating(existingRatingDiv);
+		return;
+	}
+
+	const observer = new MutationObserver(() => {
+		const ratingDiv = document.getElementsByClassName("Rating")[0];
+		if (ratingDiv) {
+			observer.disconnect();
+			injectRating(ratingDiv);
+		}
+	});
+	observer.observe(document.body, { childList: true, subtree: true });
 }
 
-window.onload = function() {
-	if (window.location.href.includes("/catalog")) {
-    	readStorage().then(() => acornize());
-	} else if (window.location.href.includes("/asset/")) {
+function init() {
+	if (window.location.pathname.includes("/catalog")) {
+		readStorage().then(() => acornize());
+	} else if (window.location.pathname.includes("/asset/")) {
 		displayRatingsOnAssetPage();
 	}
-};
+}
+
+if (document.readyState === "complete") {
+	init();
+} else {
+	window.addEventListener("load", init);
+}
