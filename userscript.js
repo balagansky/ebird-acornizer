@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBird Acornizer
 // @namespace    https://github.com/balagansky/
-// @version      2026-05-12
+// @version      2026-11-16
 // @description  Custom tags and improved rating display for eBird media.
 // @author       Ruslan Balagansky
 // @license	     MIT
@@ -94,6 +94,7 @@ async function readSettings()
 	settings = readSettings || {
 		maxResults: 100
 	};
+	settings.maxResults = Number(settings.maxResults) || 100;
 }
 
 async function saveSettings()
@@ -177,30 +178,61 @@ function clearResults() {
 	results = [];
 	resultIds = new Set();
 	resultOrigOrder = {};
+	additionalLoadCount = 0;
+	isLoadingMore = false;
+	lastLoadResultCount = 0;
+	clearTimeout(loadMoreTimeout);
 }
 
 var additionalLoadCount = 0;
+var isLoadingMore = false;
+var lastLoadResultCount = 0;
+var loadMoreTimeout = null;
 const cImagesPerLoad = 30;
 
 function loadMoreResults() {
-	if (results.length == 0)
+	if (results.length == 0 || !settings || !isViewSupported())
+		return;
+
+	if (isLoadingMore && results.length === lastLoadResultCount)
 		return;
 
 	var pagination = document.getElementsByClassName("pagination")[0];
-	for (var pagChild of pagination.childNodes) {
-		if (pagChild.type == "button") {
-			if (results.length >= settings.maxResults) {
-				console.log("Result limit reached.");
-			} else if (additionalLoadCount > settings.maxResults / cImagesPerLoad) {
-				console.log("Safety additional load limit reached");
-			} else if (isViewSupported()) {
-				console.log("loading more results");
-				pagChild.click();
-				additionalLoadCount += 1;
-			}
-			break;
-		}
+	if (!pagination)
+		return;
+
+	var loadButton = pagination.querySelector("button");
+	if (!loadButton || loadButton.disabled || loadButton.getAttribute("aria-disabled") === "true")
+		return;
+
+	const maxResults = Number(settings.maxResults) || 100;
+	if (results.length >= maxResults) {
+		console.log("Result limit reached.");
+	} else if (additionalLoadCount > Math.ceil(maxResults / cImagesPerLoad)) {
+		console.log("Safety additional load limit reached");
+	} else {
+		console.log("loading more results");
+		isLoadingMore = true;
+		lastLoadResultCount = results.length;
+		additionalLoadCount += 1;
+		clearTimeout(loadMoreTimeout);
+		loadMoreTimeout = setTimeout(() => {
+			isLoadingMore = false;
+		}, 4000);
+		loadButton.click();
 	}
+}
+
+function applyAcorns() {
+	if (!readNewCards())
+		return;
+
+	console.log("# results: " + results.length);
+
+	isLoadingMore = false;
+	clearTimeout(loadMoreTimeout);
+	updateOrdering();
+	loadMoreResults();
 }
 
 function getResultId(result) {
@@ -269,26 +301,95 @@ function createAcornizerIconElement(size)
 	return span;
 }
 
+const cMaxConcurrentRatingRequests = 6;
+var activeRatingRequests = 0;
+var ratingRequestQueue = [];
+var inFlightRatings = new Set();
+
+function processRatingQueue() {
+	while (activeRatingRequests < cMaxConcurrentRatingRequests && ratingRequestQueue.length > 0) {
+		const task = ratingRequestQueue.shift();
+		activeRatingRequests++;
+		task().finally(() => {
+			activeRatingRequests--;
+			processRatingQueue();
+		});
+	}
+}
+
+function fetchCardRating(resultId, retries = 2) {
+	if (inFlightRatings.has(resultId)) return Promise.resolve();
+	inFlightRatings.add(resultId);
+
+	return new Promise((resolve) => {
+		ratingRequestQueue.push(async () => {
+			try {
+				const r = await fetch(`${window.location.origin}/internal/v1/get-rating/${resultId}`);
+				if (!r.ok) {
+					if ((r.status === 429 || r.status >= 500) && retries > 0) {
+						inFlightRatings.delete(resultId);
+						await new Promise(res => setTimeout(res, 500 * (3 - retries)));
+						resolve(fetchCardRating(resultId, retries - 1));
+						return;
+					}
+					throw new Error(`HTTP ${r.status} ${r.statusText}`);
+				}
+
+				const data = await r.json();
+				const ratingDivToUpdate = document.getElementById(`avg${resultId}`);
+				if (!ratingDivToUpdate) return;
+
+				const resultRatings = data && data[resultId];
+				let avgRatingTxt = 'Avg: None';
+				if (resultRatings && resultRatings.ratingAverage > 0) {
+					avgRatingTxt = 'Avg: ' + parseFloat(resultRatings.ratingAverage.toFixed(3)).toString();
+				}
+
+				let myRatingTxt = '';
+				if (resultRatings && "myRating" in resultRatings && resultRatings.myRating > 0) {
+					myRatingTxt = "My: " + resultRatings.myRating.toString();
+				}
+
+				ratingDivToUpdate.innerHTML = myRatingTxt + " | " + avgRatingTxt;
+			} catch (err) {
+				console.error(`rating query failed for ${resultId}:`, err);
+				const ratingDivToUpdate = document.getElementById(`avg${resultId}`);
+				if (ratingDivToUpdate) {
+					ratingDivToUpdate.innerHTML = 'Avg: (error)';
+				}
+			} finally {
+				inFlightRatings.delete(resultId);
+				resolve();
+			}
+		});
+		processRatingQueue();
+	});
+}
+
 function readNewCards() {
+	// Drop any card references React detached during hydration/re-render
+	results = results.filter(r => r.isConnected);
+
 	var resultItems = document.getElementsByClassName("ResultsGrid-card");
 	var gotNewResult = false;
 	var cardOrder = 1;
 	for (var result of resultItems) {
 		const resultId = getResultId(result);
-		if (!resultIds.has(resultId))
+		var capDiv = result.getElementsByClassName("ResultsGrid-caption")[0];
+		const alreadyInjected = capDiv && capDiv.getElementsByClassName("favDiv").length > 0;
+
+		if (!resultIds.has(resultId) || !alreadyInjected)
 		{
 			resultOrigOrder[resultId] = cardOrder;
-
 			gotNewResult = true;
-			//console.log("num ratings " + getNumRatings(result));
-			//console.log("rating " + getStarRating(result));
 			resultIds.add(resultId);
-			// NOTE: cloning breaks site code. Have to manipulate in place.
-			results.push(result);
+
+			if (!results.includes(result)) {
+				results.push(result);
+			}
 
 			// add acornizer controls
-			var capDiv = result.getElementsByClassName("ResultsGrid-caption")[0];
-			if (capDiv.getElementsByClassName("favDiv").length == 0) {
+			if (capDiv && !alreadyInjected) {
 				// add fav div
 				var userDiv = capDiv.getElementsByClassName("userDateLoc")[0];
 				var favDiv = document.createElement("div");
@@ -313,7 +414,7 @@ function readNewCards() {
 					}
 					saveFavorites();
 					updateOrdering();
-					});
+				});
 				favDiv.appendChild(favCheck);
 				favDiv.appendChild(document.createTextNode("Favorite "));
 
@@ -333,7 +434,7 @@ function readNewCards() {
 					}
 					saveFavorites();
 					updateOrdering();
-					});
+				});
 				favDiv.appendChild(goodCheck);
 				favDiv.appendChild(document.createTextNode("Good "));
 
@@ -353,7 +454,7 @@ function readNewCards() {
 					}
 					saveFavorites();
 					updateOrdering();
-					});
+				});
 				favDiv.appendChild(altCheck);
 				favDiv.appendChild(document.createTextNode("Alternate "));
 
@@ -369,7 +470,7 @@ function readNewCards() {
 					}
 					saveFavorites();
 					updateOrdering();
-					});
+				});
 				favDiv.appendChild(document.createTextNode(" | "));
 				favDiv.appendChild(funnyCheck);
 				favDiv.appendChild(document.createTextNode("Funny "));
@@ -386,7 +487,7 @@ function readNewCards() {
 					}
 					saveFavorites();
 					updateOrdering();
-					});
+				});
 				favDiv.appendChild(stareCheck);
 				favDiv.appendChild(document.createTextNode("Staring"));
 
@@ -407,12 +508,13 @@ function readNewCards() {
 
 				// add average rating (query api)
 				try {
-					// for result item
 					var modifiedRatingDiv = document.createElement("div");
 					modifiedRatingDiv.style = "display: flex; justify-content: space-between";
 					capDiv.insertBefore(modifiedRatingDiv, userDiv);
 					var ratingAnchor = capDiv.getElementsByClassName("RatingStars")[0];
-					modifiedRatingDiv.appendChild(ratingAnchor);
+					if (ratingAnchor) {
+						modifiedRatingDiv.appendChild(ratingAnchor);
+					}
 					var customRatingDiv = document.createElement("div");
 					customRatingDiv.style = "display: flex";
 					customRatingDiv.appendChild(createAcornizerIconElement(18));
@@ -422,29 +524,9 @@ function readNewCards() {
 					customRatingDiv.appendChild(avgRatingDiv);
 					modifiedRatingDiv.appendChild(customRatingDiv);
 
-					var internalApiDomain = window.location.href.split('/catalog')[0];
-					fetch(`${internalApiDomain}/internal/v1/get-rating/${resultId}`)
-						.then(r => {
-							if (r.ok) {
-								return r.json();
-							}
-							throw new Error('rating query failed');
-						})
-						.then(data => {
-							var ratingDivToUpdate = document.getElementById(`avg${resultId}`);
-							var resultRatings = data[resultId];
-							avgRatingTxt = 'Avg: ' + parseFloat(resultRatings.ratingAverage.toFixed(3)).toString();
-							myRatingTxt = '';
-							if ("myRating" in resultRatings && resultRatings.myRating > 0) {
-								myRatingTxt = "My: " + resultRatings.myRating.toString();
-							}
-							ratingDivToUpdate.innerHTML = myRatingTxt + " | " + avgRatingTxt;
-						})
-						.catch(err => {
-							console.error('rating query failed');
-						});
+					fetchCardRating(resultId);
 				} catch (e) {
-					// ignoring missing ratings, etc
+					console.error(`failed setting up rating UI for ${resultId}:`, e);
 				}
 			}
 		}
@@ -531,25 +613,34 @@ function applyAcorns() {
 	console.log("# results: " + results.length);
 
 	updateOrdering();
+	loadMoreResults();
 }
 
 var resultsObserver = null;
+var observedResultsGrid = null;
 
 function observeResults() {
-	if (!resultsObserver) {
-		resultsObserver = new MutationObserver(function(mutations) {
-			mutations.forEach(function(mutation) {
-				for (var addedNode of mutation.addedNodes) {
-					applyAcorns();
-					if (addedNode.type == "li") {
-						applyAcorns();
-					}
-				}
-			})
-		});
-		var resultsGrid = document.getElementsByClassName("ResultsGrid")[0];
-		resultsObserver.observe(resultsGrid, { childList: true });
+	var resultsGrid = document.getElementsByClassName("ResultsGrid")[0];
+	if (!resultsGrid) return;
+
+	if (resultsObserver && observedResultsGrid === resultsGrid) {
+		return;
 	}
+
+	if (resultsObserver) {
+		resultsObserver.disconnect();
+	}
+
+	observedResultsGrid = resultsGrid;
+	resultsObserver = new MutationObserver(function(mutations) {
+		for (var mutation of mutations) {
+			if (mutation.addedNodes.length > 0) {
+				applyAcorns();
+				break;
+			}
+		}
+	});
+	resultsObserver.observe(resultsGrid, { childList: true });
 }
 
 function processSearchResults() {
@@ -570,38 +661,18 @@ function refreshView() {
 
 var wasViewSupported = isViewSupported();
 function observePageChanges() {
-	var pagination = document.getElementsByClassName("pagination")[0];
-	var paginationObserver = new MutationObserver(function(mutations) {
-			mutations.forEach(function(mutation) {
-				for (var addedNode of mutation.addedNodes) {
-					if (addedNode.type == "button") {
-						if (!isViewSupported())
-							return;
-						loadMoreResults();
-					}
-				}
-			})
-		});
-	paginationObserver.observe(pagination, { childList: true });
-
-	var viewObserver = new MutationObserver(function(mutations) {
-			if (wasViewSupported != isViewSupported())
-			{
-				console.log("view change");
-				if (isViewSupported()) {
-					refreshView();
-				}
-				addSettings();
-			}
-			wasViewSupported = isViewSupported();
-		});
-	viewObserver.observe(document, { childList: true, subtree: true });
+	let observedPagination = null;
+	let paginationObserver = null;
+	let activeFiltersAttached = false;
+	let sortAttached = false;
+	let tabsAttached = false;
+	var filterSpanObservers = [];
 
 	function observeFilterElement(element, observeAttributes = false) {
-		//console.log("observing " + element.textContent);
-		var filterSpanObserver = new MutationObserver(function (mutations) {
+		var filterSpanObserver = new MutationObserver(function () {
 			console.log("filter change");
 			clearResults();
+			applyAcorns();
 			loadMoreResults();
 		});
 		filterSpanObserver.observe(element, {
@@ -610,42 +681,107 @@ function observePageChanges() {
 		filterSpanObservers.push(filterSpanObserver);
 	}
 
-	var activeFiltersDiv = document.getElementsByClassName("ActiveFilters")[0];
-	var filterSpanObservers = [];
-	var filterObserver = new MutationObserver(function(mutations) {
-			console.log("resetting results");
+	function attachObservers() {
+		var pagination = document.getElementsByClassName("pagination")[0];
+		if (pagination && pagination !== observedPagination) {
+			if (paginationObserver) paginationObserver.disconnect();
+			observedPagination = pagination;
+			paginationObserver = new MutationObserver(function() {
+				if (!isViewSupported()) return;
+				loadMoreResults();
+			});
+			paginationObserver.observe(pagination, {
+				childList: true,
+				subtree: true,
+				attributes: true,
+				attributeFilter: ["disabled", "aria-disabled", "class"]
+			});
+		}
 
-			for (var mutation of mutations) {
-				for (var addedNode of mutation.addedNodes) {
-					for (var span of addedNode.getElementsByTagName("span")) {
-						observeFilterElement(span);
+		if (!activeFiltersAttached) {
+			var activeFiltersDiv = document.getElementsByClassName("ActiveFilters")[0];
+			if (activeFiltersDiv) {
+				activeFiltersAttached = true;
+				var filterObserver = new MutationObserver(function(mutations) {
+					console.log("resetting results");
+					for (var mutation of mutations) {
+						for (var addedNode of mutation.addedNodes) {
+							if (addedNode.getElementsByTagName) {
+								for (var span of addedNode.getElementsByTagName("span")) {
+									observeFilterElement(span);
+								}
+							}
+						}
 					}
+					clearResults();
+					applyAcorns();
+					loadMoreResults();
+				});
+				filterObserver.observe(activeFiltersDiv, { childList: true, subtree: true });
+				for (let span of activeFiltersDiv.getElementsByTagName("span")) {
+					observeFilterElement(span);
 				}
 			}
+		}
 
-			clearResults();
-			loadMoreResults();
-		});
-	filterObserver.observe(activeFiltersDiv, { childList: true, subtree: true });
-	for (let span of activeFiltersDiv.getElementsByTagName("span")) {
-		observeFilterElement(span);
+		if (!sortAttached) {
+			var filtersDiv = document.getElementsByClassName("filters")[0];
+			var currentSortDiv = filtersDiv && filtersDiv.getElementsByClassName("filterSection--last")[0];
+			if (currentSortDiv) {
+				sortAttached = true;
+				for (let span of currentSortDiv.getElementsByTagName("span")) {
+					observeFilterElement(span);
+				}
+			}
+		}
+
+		if (!tabsAttached) {
+			var tabsDiv = document.getElementsByClassName("tabs")[0];
+			if (tabsDiv) {
+				tabsAttached = true;
+				for (let button of tabsDiv.getElementsByTagName("button")) {
+					observeFilterElement(button, true);
+				}
+			}
+		}
 	}
 
-	var filtersDiv = document.getElementsByClassName("filters")[0];
-	var currentSortDiv = filtersDiv.getElementsByClassName("filterSection--last")[0];
-	for (let span of currentSortDiv.getElementsByTagName("span")) {
-		observeFilterElement(span);
-	}
+	attachObservers();
 
-	// update when switching media type (birds vs habitats etc)
-	var tabsDiv = document.getElementsByClassName("tabs")[0];
-	for (let button of tabsDiv.getElementsByTagName("button")) {
-		observeFilterElement(button, true);
-	}
+	let syncTimer = null;
+	var viewObserver = new MutationObserver(function() {
+		clearTimeout(syncTimer);
+		syncTimer = setTimeout(() => {
+			attachObservers();
+
+			const supported = isViewSupported();
+			const currentGrid = document.getElementsByClassName("ResultsGrid")[0];
+
+			if (wasViewSupported != supported || (supported && currentGrid !== observedResultsGrid)) {
+				console.log("view or grid change");
+				if (supported) {
+					refreshView();
+				}
+				addSettings();
+			} else if (supported) {
+				if (!document.getElementById("settingsDiv")) {
+					addSettings();
+				}
+				if (document.querySelector(".ResultsGrid-card .ResultsGrid-caption:not(:has(.favDiv))")) {
+					applyAcorns();
+				}
+				loadMoreResults();
+			}
+			wasViewSupported = supported;
+		}, 150);
+	});
+	viewObserver.observe(document.body, { childList: true, subtree: true });
 }
 
 function addSettings()
 {
+	if (!settings) return;
+	
 	var existingSettingsDiv = document.getElementById("settingsDiv");
 	if (existingSettingsDiv)
 		existingSettingsDiv.parentElement.removeChild(existingSettingsDiv);
@@ -667,7 +803,9 @@ function addSettings()
 	maxResultsInput.value = settings.maxResults;
 	maxResultsInput.addEventListener("change", (e) => {
 		var input = document.getElementById("maxResultsInput");
-		input.value = Math.min(input.max, Math.max(input.min, input.value));
+		input.value = Math.min(Number(input.max), Math.max(Number(input.min), Number(input.value) || Number(input.min)));
+		additionalLoadCount = 0;
+		isLoadingMore = false;
 		updateSettings().then(loadMoreResults);
 	});
 
@@ -743,7 +881,7 @@ function addSettings()
 async function updateSettings()
 {
 	await readSettings();
-	settings.maxResults = document.getElementById("maxResultsInput").value;
+	settings.maxResults = Number(document.getElementById("maxResultsInput").value) || 100;
 	settings.sortByFavorites = document.getElementById("favSortCheck").checked;
 	settings.sortByAlternates = document.getElementById("altSortCheck").checked;
 	settings.sortByNumRatings = document.getElementById("numRatingsSortCheck").checked;
@@ -816,9 +954,41 @@ function displayRatingsOnAssetPage() {
 	observer.observe(document.body, { childList: true, subtree: true });
 }
 
+function waitForReactHydration(callback) {
+	const isHydrated = () => {
+		const grid = document.getElementsByClassName("ResultsGrid")[0];
+		if (!grid) return false;
+		return Object.keys(grid).some(k => k.startsWith("__react"));
+	};
+
+	let settleTimer = null;
+	let maxTimer = null;
+	const observer = new MutationObserver(() => {
+		if (isHydrated()) {
+			clearTimeout(settleTimer);
+			settleTimer = setTimeout(finish, 150);
+		}
+	});
+
+	const finish = () => {
+		clearTimeout(settleTimer);
+		clearTimeout(maxTimer);
+		observer.disconnect();
+		callback();
+	};
+
+	observer.observe(document.body, { childList: true, subtree: true });
+
+	if (isHydrated()) {
+		settleTimer = setTimeout(finish, 150);
+	}
+	// Fallback in case React internals change
+	maxTimer = setTimeout(finish, 600);
+}
+
 function init() {
 	if (window.location.pathname.includes("/catalog")) {
-		readStorage().then(() => acornize());
+		readStorage().then(() => waitForReactHydration(() => acornize()));
 	} else if (window.location.pathname.includes("/asset/")) {
 		displayRatingsOnAssetPage();
 	}
