@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eBird Acornizer
 // @namespace    https://github.com/balagansky/
-// @version      2026.11.16
+// @version      2026.12.29
 // @description  Custom tags and improved rating display for eBird media.
 // @author       Ruslan Balagansky
 // @license	     MIT
