@@ -28,19 +28,31 @@ var stares;
 const cMaxAutoLoad = 500;
 
 // import/export functions
-function importFavorites() {
+async function importFavorites() {
 	var dataStr = prompt("Enter data (exported with Export function): ");
+	if (dataStr === null)
+		return;
+
 	try {
 		var data = JSON.parse(dataStr);
-		for (const key in data) {
-			GM.setValue(key, data[key]);
-			console.log("Saved data for key: " + key);
-		}
-
-		alert("Data imported! Refresh the page to see changes.");
+		if (data === null || typeof data !== "object" || Array.isArray(data))
+			throw new Error("Expected an object from Export Tags");
 	} catch (e) {
 		alert("Failed to import data. Please check the format and try again.");
+		return;
 	}
+
+	try {
+		for (const key in data) {
+			await GM.setValue(key, data[key]);
+			console.log("Saved data for key: " + key);
+		}
+	} catch (e) {
+		alert("Could not save all imported data. Some changes may already have been saved.");
+		return;
+	}
+
+	alert("Data imported! Refresh the page to see changes.");
 }
 
 function exportFavorites() {
