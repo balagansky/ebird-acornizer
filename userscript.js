@@ -63,10 +63,12 @@ function exportFavorites() {
 			console.log("Loaded data for key: " + key);
 		}
 
-		GM.setClipboard(JSON.stringify(data), "text").then(function() {
-			alert("Exported data to clipboard.");
-		});
-	});
+		await GM.setClipboard(JSON.stringify(data), "text");
+		alert("Exported data to clipboard.");
+	}).catch(function(error) {
+		console.error("Could not export favorites:", error);
+		alert("Could not export favorites.");
+    });
 }
 
 GM.registerMenuCommand("Import Tags", importFavorites);
